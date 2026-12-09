@@ -27,6 +27,7 @@ import {
   type PipeTransform,
 } from '../../common/index.js';
 import { BaseExceptionFilter, type ExceptionFilterAdapter } from '../exceptions/base-exception-filter.js';
+import { Reflector } from '../services/reflector.service.js';
 
 interface RouteDefinition {
   methodName: string;
@@ -130,6 +131,7 @@ export class RouterExplorer {
     private readonly applicationRef: ExceptionFilterAdapter,
     private readonly globalPipes: Array<PipeTransform | Function> = [],
     private readonly globalGuards: Array<CanActivate | Function> = [],
+    private readonly reflector: Reflector = new Reflector(),
   ) {}
 
   /** 读取 @Controller() 设置的路径前缀。 */
@@ -314,9 +316,8 @@ export class RouterExplorer {
             );
 
             for (const guard of guards) {
-              // 当前按请求实例化；类绑定的 DI 与实例复用留到 Binding guards。
-              const instance =
-                typeof guard === 'function' ? new (guard as new () => CanActivate)() : (guard as CanActivate);
+              // 类绑定 Guard 走最小构造注入；通用 Provider 注入与实例复用仍留 G-001。
+              const instance = this.createGuardInstance(guard);
 
               const allowed = await instance.canActivate(guardContext);
               if (!allowed) {
@@ -398,6 +399,24 @@ export class RouterExplorer {
       // 适配器成功注册后，记录 HTTP 方法与完整路径。
       this.logger.log(`Mapped {${route.path}, ${RequestMethod[route.method]}} route`);
     }
+  }
+
+  /** 类绑定 Guard 的最小构造注入：目前只支持框架级 Reflector。 */
+  private createGuardInstance(guard: CanActivate | Function): CanActivate {
+    if (typeof guard !== 'function') {
+      return guard;
+    }
+
+    const paramTypes = (Reflect.getMetadata('design:paramtypes', guard) ?? []) as unknown[];
+    const args = paramTypes.map((paramType) => {
+      if (paramType === Reflector) {
+        return this.reflector;
+      }
+
+      throw new Error(`Guard ${guard.name} 依赖的 ${String(paramType)} 暂不支持注入`);
+    });
+
+    return new (guard as new (...args: unknown[]) => CanActivate)(...args);
   }
 
   /** 从方法级与 Controller 级 @UseFilters 元数据中选出第一个匹配当前异常的过滤器。 */
